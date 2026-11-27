@@ -56,6 +56,7 @@ struct msm_dp_display_private {
 
 	struct mutex plugged_lock;
 	bool plugged;
+	bool link_prepared;
 
 	struct drm_device *drm_dev;
 
@@ -329,22 +330,28 @@ end:
  *
  * Prepare DP PHY for the AUX transactions to succeed.
  *
- * Returns: true if this call has initliazed the PHY and false if the PHY has
- * already been setup beforehand.
+ * Returns: 1 if this call initialized the PHY, 0 if the PHY was already
+ * initialized, or a negative errno if phy_init() failed.
  */
-static bool msm_dp_display_host_phy_init(struct msm_dp_display_private *dp)
+static int msm_dp_display_host_phy_init(struct msm_dp_display_private *dp)
 {
+	int ret;
+
 	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
-		dp->msm_dp_display.connector_type, dp->core_initialized,
-		dp->phy_initialized);
+		   dp->msm_dp_display.connector_type, dp->core_initialized,
+		   dp->phy_initialized);
 
 	if (!dp->phy_initialized) {
-		msm_dp_ctrl_phy_init(dp->ctrl);
+		ret = msm_dp_ctrl_phy_init(dp->ctrl);
+		if (ret) {
+			DRM_ERROR("failed to initialize DP PHY, rc=%d\n", ret);
+			return ret;
+		}
 		dp->phy_initialized = true;
-		return true;
+		return 1;
 	}
 
-	return false;
+	return 0;
 }
 
 static void msm_dp_display_host_phy_exit(struct msm_dp_display_private *dp)
@@ -433,7 +440,14 @@ static int msm_dp_hpd_plug_handle_locked(struct msm_dp_display_private *dp)
 
 	msm_dp_aux_enable_xfers(dp->aux, true);
 
-	msm_dp_display_host_phy_init(dp);
+	ret = msm_dp_display_host_phy_init(dp);
+	if (ret < 0) {
+		if (!dp->plugged) {
+			msm_dp_aux_enable_xfers(dp->aux, false);
+			pm_runtime_put_sync(&pdev->dev);
+		}
+		return ret;
+	}
 
 	ret = msm_dp_display_process_hpd_high(dp);
 
@@ -488,8 +502,8 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 	if (!dp->msm_dp_display.is_edp)
 		drm_edid_connector_update(dp->msm_dp_display.connector, NULL);
 
-	/* triggered by irq_hdp with sink_count = 0 */
-	if (dp->link->sink_count == 0)
+	/* Tear down PHY immediately if no link teardown will follow */
+	if (!dp->link_prepared)
 		msm_dp_display_host_phy_exit(dp);
 
 	/*
@@ -528,7 +542,9 @@ static int msm_dp_irq_hpd_handle_locked(struct msm_dp_display_private *dp)
 		   dp->link->sink_count);
 
 	msm_dp_aux_enable_xfers(dp->aux, true);
-	msm_dp_display_host_phy_init(dp);
+	rc = msm_dp_display_host_phy_init(dp);
+	if (rc < 0)
+		return rc;
 
 	/* check for any test request issued by sink */
 	rc = msm_dp_link_process_request(dp->link);
@@ -678,22 +694,62 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
 		return rc;
 	}
 
-	if (dp->link->sink_count == 0)
+	mutex_lock(&dp->plugged_lock);
+	if (dp->link->sink_count == 0) {
+		mutex_unlock(&dp->plugged_lock);
+		pm_runtime_put_sync(&msm_dp_display->pdev->dev);
 		return -ENOTCONN;
+	}
 
 	if (!msm_dp_display->power_on) {
-		msm_dp_display_host_phy_init(dp);
+		rc = msm_dp_display_host_phy_init(dp);
+		if (rc < 0) {
+			mutex_unlock(&dp->plugged_lock);
+			pm_runtime_put_sync(&msm_dp_display->pdev->dev);
+			return rc;
+		}
 		force_link_train = true;
 	}
+	dp->link_prepared = true;
+	mutex_unlock(&dp->plugged_lock);
 
 	rc = msm_dp_ctrl_on_link(dp->ctrl, dp->panel);
 	if (rc) {
 		DRM_ERROR("Failed link training (rc=%d)\n", rc);
 		// TODO: schedule drm_connector_set_link_status_property()
-		return rc;
+		goto err_on_link;
 	}
 
-	return msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
+	rc = msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
+	if (rc) {
+		msm_dp_ctrl_off_link(dp->ctrl, dp->panel);
+		goto err_prepare_stream;
+	}
+
+	return 0;
+
+err_on_link:
+	mutex_lock(&dp->plugged_lock);
+	dp->link_prepared = false;
+	if (rc == -ECONNRESET) {
+		msm_dp_display_host_phy_exit(dp);
+		if (dp->plugged)
+			msm_dp_display_host_phy_init(dp);
+	} else if (!dp->plugged) {
+		msm_dp_display_host_phy_exit(dp);
+	}
+	mutex_unlock(&dp->plugged_lock);
+	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
+	return rc;
+
+err_prepare_stream:
+	mutex_lock(&dp->plugged_lock);
+	dp->link_prepared = false;
+	if (!dp->plugged)
+		msm_dp_display_host_phy_exit(dp);
+	mutex_unlock(&dp->plugged_lock);
+	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
+	return rc;
 }
 
 static int msm_dp_display_enable(struct msm_dp_display_private *dp,
@@ -955,7 +1011,12 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 		return status;
 	}
 
-	phy_deinit = msm_dp_display_host_phy_init(priv);
+	ret = msm_dp_display_host_phy_init(priv);
+	if (ret < 0) {
+		phy_deinit = false;
+		goto end;
+	}
+	phy_deinit = ret > 0;
 
 	msm_dp_aux_enable_xfers(priv->aux, true);
 
@@ -1003,7 +1064,7 @@ end:
 		if (was_plugged)
 			pm_runtime_put_sync(&dp->pdev->dev);
 	} else {
-		if (phy_deinit || was_plugged) {
+		if (phy_deinit || (was_plugged && !priv->link_prepared)) {
 			msm_dp_aux_enable_xfers(priv->aux, false);
 			msm_dp_display_host_phy_exit(priv);
 		}
@@ -1570,20 +1631,35 @@ void msm_dp_display_atomic_disable(struct msm_dp *dp)
 static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)
 {
 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+	bool keep_dongle_phy;
+
+	mutex_lock(&dp->plugged_lock);
+	if (!dp->link_prepared) {
+		msm_dp_display->power_on = false;
+		mutex_unlock(&dp->plugged_lock);
+		return;
+	}
+	keep_dongle_phy = dp->plugged && dp->link->sink_count == 0;
+	mutex_unlock(&dp->plugged_lock);
 
 	/* dongle is still connected but sinks are disconnected */
-	if (dp->link->sink_count == 0)
+	if (keep_dongle_phy)
 		msm_dp_link_psm_config(dp->link, &dp->panel->link_info, true);
 
 	msm_dp_ctrl_off_link(dp->ctrl, dp->panel);
 
-	if (dp->link->sink_count == 0)
+	mutex_lock(&dp->plugged_lock);
+	if (dp->plugged && dp->link->sink_count == 0) {
 		/* re-init the PHY so that we can listen to Dongle disconnect */
-		msm_dp_ctrl_reinit_phy(dp->ctrl);
-	else
+		if (msm_dp_ctrl_reinit_phy(dp->ctrl))
+			dp->phy_initialized = false;
+	} else {
 		msm_dp_display_host_phy_exit(dp);
+	}
 
 	msm_dp_display->power_on = false;
+	dp->link_prepared = false;
+	mutex_unlock(&dp->plugged_lock);
 
 	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
 
