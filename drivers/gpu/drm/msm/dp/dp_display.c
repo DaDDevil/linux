@@ -293,7 +293,7 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 	if (!drm_edid) {
 		DRM_ERROR("panel edid read failed\n");
 		/* check edid read fail is due to unplug */
-		if (!msm_dp_aux_is_link_connected(dp->aux))
+		if (!msm_dp_aux_is_link_active(dp->aux))
 			return -ETIMEDOUT;
 	}
 
@@ -399,6 +399,13 @@ static int msm_dp_display_handle_irq_hpd(struct msm_dp_display_private *dp)
 
 	drm_dbg_dp(dp->drm_dev, "%d\n", sink_request);
 
+	if ((sink_request & DP_LINK_STATUS_UPDATED) &&
+	    !dp->msm_dp_display.power_on) {
+		drm_dbg_dp(dp->drm_dev,
+			   "Skipping link maintenance while display is off\n");
+		return 0;
+	}
+
 	msm_dp_ctrl_handle_sink_request(dp->ctrl, dp->panel);
 
 	if (sink_request & DP_TEST_LINK_VIDEO_PATTERN)
@@ -407,21 +414,21 @@ static int msm_dp_display_handle_irq_hpd(struct msm_dp_display_private *dp)
 	return 0;
 }
 
-static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
+static int msm_dp_hpd_plug_handle_locked(struct msm_dp_display_private *dp)
 {
 	int ret;
 	struct platform_device *pdev = dp->msm_dp_display.pdev;
 
 	drm_dbg_dp(dp->drm_dev, "Before, type=%d sink_count=%d\n",
-			dp->msm_dp_display.connector_type,
-			dp->link->sink_count);
+		   dp->msm_dp_display.connector_type,
+		   dp->link->sink_count);
 
-	guard(mutex)(&dp->plugged_lock);
-
-	ret = pm_runtime_resume_and_get(&pdev->dev);
-	if (ret) {
-		DRM_ERROR("failed to pm_runtime_resume\n");
-		return ret;
+	if (!dp->plugged) {
+		ret = pm_runtime_resume_and_get(&pdev->dev);
+		if (ret) {
+			DRM_ERROR("failed to pm_runtime_resume\n");
+			return ret;
+		}
 	}
 
 	msm_dp_aux_enable_xfers(dp->aux, true);
@@ -431,13 +438,20 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 	ret = msm_dp_display_process_hpd_high(dp);
 
 	drm_dbg_dp(dp->drm_dev, "After, type=%d sink_count=%d\n",
-			dp->msm_dp_display.connector_type,
-			dp->link->sink_count);
+		   dp->msm_dp_display.connector_type,
+		   dp->link->sink_count);
 
 	dp->plugged = true;
 
 	return ret;
-};
+}
+
+static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
+{
+	guard(mutex)(&dp->plugged_lock);
+
+	return msm_dp_hpd_plug_handle_locked(dp);
+}
 
 static void msm_dp_display_handle_plugged_change(struct msm_dp *msm_dp_display,
 		bool plugged)
@@ -503,17 +517,18 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 	return 0;
 }
 
-static int msm_dp_irq_hpd_handle(struct msm_dp_display_private *dp)
+static int msm_dp_irq_hpd_handle_locked(struct msm_dp_display_private *dp)
 {
 	u32 sink_request;
 	int rc = 0;
 
-	guard(mutex)(&dp->plugged_lock);
-
 	/* irq_hpd can happen at either connected or disconnected state */
 	drm_dbg_dp(dp->drm_dev, "Before, type=%d, sink_count=%d\n",
-			dp->msm_dp_display.connector_type,
-			dp->link->sink_count);
+		   dp->msm_dp_display.connector_type,
+		   dp->link->sink_count);
+
+	msm_dp_aux_enable_xfers(dp->aux, true);
+	msm_dp_display_host_phy_init(dp);
 
 	/* check for any test request issued by sink */
 	rc = msm_dp_link_process_request(dp->link);
@@ -527,10 +542,27 @@ static int msm_dp_irq_hpd_handle(struct msm_dp_display_private *dp)
 	}
 
 	drm_dbg_dp(dp->drm_dev, "After, type=%d, sink_count=%d\n",
-			dp->msm_dp_display.connector_type,
-			dp->link->sink_count);
+		   dp->msm_dp_display.connector_type,
+		   dp->link->sink_count);
 
 	return rc;
+}
+
+static int msm_dp_irq_hpd_handle(struct msm_dp_display_private *dp)
+{
+	guard(mutex)(&dp->plugged_lock);
+
+	return msm_dp_irq_hpd_handle_locked(dp);
+}
+
+static int msm_dp_oob_hpd_connect_handle(struct msm_dp_display_private *dp)
+{
+	guard(mutex)(&dp->plugged_lock);
+
+	if (dp->plugged)
+		return msm_dp_irq_hpd_handle_locked(dp);
+
+	return msm_dp_hpd_plug_handle_locked(dp);
 }
 
 static void msm_dp_display_deinit_sub_modules(struct msm_dp_display_private *dp)
@@ -905,6 +937,7 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
 	struct drm_dp_desc desc;
 	bool phy_deinit;
+	bool was_plugged;
 	int ret;
 
 	dp = to_dp_bridge(bridge)->msm_dp_display;
@@ -912,6 +945,10 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 	priv = container_of(dp, struct msm_dp_display_private, msm_dp_display);
 
 	guard(mutex)(&priv->plugged_lock);
+	was_plugged = priv->plugged;
+	if (!was_plugged && !msm_dp_aux_is_hw_hpd_enabled(priv->aux))
+		return status;
+
 	ret = pm_runtime_resume_and_get(&dp->pdev->dev);
 	if (ret) {
 		DRM_ERROR("failed to pm_runtime_resume\n");
@@ -958,16 +995,22 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 
 end:
 	/*
-	 * If we detected the DPRX, leave the controller on so that it doesn't
-	 * lose the state.
+	 * Keep a single runtime-PM reference for the plugged state. If we were
+	 * already plugged, drop this call's temporary reference; if a previously
+	 * plugged sink disappeared, drop both references.
 	 */
-	if (!priv->plugged) {
-		if (phy_deinit) {
+	if (priv->plugged) {
+		if (was_plugged)
+			pm_runtime_put_sync(&dp->pdev->dev);
+	} else {
+		if (phy_deinit || was_plugged) {
 			msm_dp_aux_enable_xfers(priv->aux, false);
 			msm_dp_display_host_phy_exit(priv);
 		}
 
 		pm_runtime_put_sync(&dp->pdev->dev);
+		if (was_plugged)
+			pm_runtime_put_sync(&dp->pdev->dev);
 	}
 
 	return status;
@@ -1623,6 +1666,8 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
 			msm_dp_hpd_plug_handle(dp);
 		} else if (hpd_link_status == ISR_IRQ_HPD_PULSE_COUNT) {
 			msm_dp_irq_hpd_handle(dp);
+		} else if (!msm_dp_aux_is_hw_hpd_enabled(dp->aux)) {
+			msm_dp_oob_hpd_connect_handle(dp);
 		} else {
 			msm_dp_hpd_plug_handle(dp);
 		}
