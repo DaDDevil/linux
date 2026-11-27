@@ -113,6 +113,8 @@ enum qcom_battmgr_variant {
 #define OPLUS_USB_SET_PPS_CURR		35
 #define OPLUS_USB_PPS_MOS_CTRL		39
 #define OPLUS_USB_OTG_BOOST_CURRENT	64
+/* OnePlus ADSP firmware reports PD-over-SDP as USB_ADAP_TYPE 17 (pd_sdp). */
+#define OPLUS_USB_ADAP_TYPE_PD_SDP	17
 
 #define OPLUS_OEM_READ_BUFFER		0x10000
 #define OPLUS_PPS_READ_BUFFER		0x10004
@@ -2501,6 +2503,22 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
 	complete(&battmgr->ack);
 }
 
+static enum power_supply_usb_type
+qcom_battmgr_usb_type(struct qcom_battmgr *battmgr, u32 raw_type)
+{
+	if (battmgr->oplus_otg_control && raw_type == OPLUS_USB_ADAP_TYPE_PD_SDP)
+		return POWER_SUPPLY_USB_TYPE_PD;
+
+	if (raw_type < BITS_PER_TYPE(sm8350_usb_psy_desc.usb_types) &&
+	    (sm8350_usb_psy_desc.usb_types & BIT(raw_type)))
+		return raw_type;
+
+	dev_dbg_once(battmgr->dev,
+		     "mapping unadvertised firmware USB adapter type %u to Unknown\n",
+		     raw_type);
+	return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+}
+
 static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 					 const struct qcom_battmgr_message *resp,
 					 size_t len)
@@ -2662,7 +2680,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->usb.current_limit = le32_to_cpu(resp->intval.value);
 			break;
 		case USB_ADAP_TYPE:
-			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
+			battmgr->usb.usb_type =
+				qcom_battmgr_usb_type(battmgr, le32_to_cpu(resp->intval.value));
 			break;
 		case OPLUS_USB_GET_PPS_STATUS:
 			battmgr->oplus.pps_status = le32_to_cpu(resp->intval.value);
