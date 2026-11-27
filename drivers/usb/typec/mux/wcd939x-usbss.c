@@ -519,6 +519,8 @@ static int wcd939x_usbss_set(struct wcd939x_usbss *usbss)
 		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
 				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXP_TO_MGX_SWITCHES |
 				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXM_TO_MGX_SWITCHES);
+		if (ret)
+			return ret;
 
 		/* 15us to allow the SBU switch to turn on again */
 		usleep_range(15, 1000);
@@ -554,17 +556,14 @@ static int wcd939x_usbss_mux_set(struct typec_mux_dev *mux,
 				 struct typec_mux_state *state)
 {
 	struct wcd939x_usbss *usbss = typec_mux_get_drvdata(mux);
+	u16 svid = state->alt ? state->alt->svid : 0;
 	int ret = 0;
 
 	mutex_lock(&usbss->lock);
 
-	if (usbss->mode != state->mode) {
+	if (usbss->mode != state->mode || usbss->svid != svid) {
 		usbss->mode = state->mode;
-
-		if (state->alt)
-			usbss->svid = state->alt->svid;
-		else
-			usbss->svid = 0; // No SVID
+		usbss->svid = svid;
 
 		ret = wcd939x_usbss_set(usbss);
 	}
