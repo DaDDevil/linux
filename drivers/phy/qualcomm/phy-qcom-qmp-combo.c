@@ -2627,6 +2627,8 @@ struct qmp_combo {
 	struct mutex phy_mutex;
 	int init_count;
 	enum qmpphy_mode qmpphy_mode;
+	enum qmpphy_mode target_mode;
+	bool reconfig_pending;
 
 	struct phy *usb_phy;
 	enum phy_mode phy_mode;
@@ -4291,38 +4293,57 @@ static int qmp_combo_com_exit(struct qmp_combo *qmp, bool force)
 	return 0;
 }
 
+static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp,
+				     enum qmpphy_mode new_mode);
+
+static void qmp_combo_flush_pending_reconfig(struct qmp_combo *qmp)
+{
+	int ret;
+
+	if (!qmp->reconfig_pending || qmp->dp_powered_on || qmp->usb4_init_count)
+		return;
+
+	qmp->reconfig_pending = false;
+	if (!qmp->init_count) {
+		qmp->qmpphy_mode = qmp->target_mode;
+		return;
+	}
+
+	ret = qmp_combo_reconfigure_phy(qmp, qmp->target_mode);
+	if (ret)
+		dev_err(qmp->dev, "failed to apply deferred PHY mode %d: %d\n",
+			qmp->target_mode, ret);
+}
+
 static int qmp_combo_dp_init(struct phy *phy)
 {
 	struct qmp_combo *qmp = phy_get_drvdata(phy);
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
 	int ret;
 
-	mutex_lock(&qmp->phy_mutex);
+	guard(mutex)(&qmp->phy_mutex);
 
 	ret = qmp_combo_com_init(qmp, false);
 	if (ret)
-		goto out_unlock;
+		return ret;
 
-	cfg->dp_aux_init(qmp);
+	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY)
+		cfg->dp_aux_init(qmp);
 
 	qmp->dp_init_count++;
 
-out_unlock:
-	mutex_unlock(&qmp->phy_mutex);
-	return ret;
+	return 0;
 }
 
 static int qmp_combo_dp_exit(struct phy *phy)
 {
 	struct qmp_combo *qmp = phy_get_drvdata(phy);
 
-	mutex_lock(&qmp->phy_mutex);
-
-	qmp_combo_com_exit(qmp, false);
+	guard(mutex)(&qmp->phy_mutex);
 
 	qmp->dp_init_count--;
-
-	mutex_unlock(&qmp->phy_mutex);
+	qmp_combo_com_exit(qmp, false);
+	qmp_combo_flush_pending_reconfig(qmp);
 
 	return 0;
 }
@@ -4333,8 +4354,14 @@ static int qmp_combo_dp_power_on(struct phy *phy)
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
 	void __iomem *tx = qmp->dp_tx;
 	void __iomem *tx2 = qmp->dp_tx2;
+	int ret;
 
-	mutex_lock(&qmp->phy_mutex);
+	guard(mutex)(&qmp->phy_mutex);
+
+	if (qmp->qmpphy_mode == QMPPHY_MODE_USB3_ONLY) {
+		dev_dbg(qmp->dev, "dp_power_on: DP PHY disabled in USB3-only mode\n");
+		return -EBUSY;
+	}
 
 	qmp_combo_dp_serdes_init(qmp);
 
@@ -4345,11 +4372,14 @@ static int qmp_combo_dp_power_on(struct phy *phy)
 	cfg->configure_dp_tx(qmp);
 
 	/* Configure link rate, swing, etc. */
-	cfg->configure_dp_phy(qmp);
+	ret = cfg->configure_dp_phy(qmp);
+	if (ret) {
+		writel(DP_PHY_PD_CTL_PSR_PWRDN,
+		       qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
+		return ret;
+	}
 
 	qmp->dp_powered_on = true;
-
-	mutex_unlock(&qmp->phy_mutex);
 
 	return 0;
 }
@@ -4358,14 +4388,15 @@ static int qmp_combo_dp_power_off(struct phy *phy)
 {
 	struct qmp_combo *qmp = phy_get_drvdata(phy);
 
-	mutex_lock(&qmp->phy_mutex);
+	guard(mutex)(&qmp->phy_mutex);
 
 	/* Assert DP PHY power down */
-	writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
+	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY)
+		writel(DP_PHY_PD_CTL_PSR_PWRDN,
+		       qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
 
 	qmp->dp_powered_on = false;
-
-	mutex_unlock(&qmp->phy_mutex);
+	qmp_combo_flush_pending_reconfig(qmp);
 
 	return 0;
 }
@@ -4549,27 +4580,37 @@ static int qmp_combo_usb_set_mode(struct phy *phy, enum phy_mode mode, int submo
 	return 0;
 }
 
-static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp, enum qmpphy_mode new_mode)
+static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp,
+				     enum qmpphy_mode new_mode)
 {
+	int ret;
+
 	dev_dbg(qmp->dev, "qmp_combo_reconfigure_phy: switching from qmpphy mode %d to %d\n",
 		qmp->qmpphy_mode, new_mode);
 
-	if (qmp->usb_init_count || qmp->usb4_init_count)
+	if ((qmp->usb_init_count || qmp->usb4_init_count) &&
+	    qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY)
 		qmp_combo_usb_power_off(qmp->usb_phy);
 
-	if (qmp->dp_init_count)
-		writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
+	if (qmp->dp_init_count && qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY)
+		writel(DP_PHY_PD_CTL_PSR_PWRDN,
+		       qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
 
 	qmp_combo_com_exit(qmp, true);
 
 	qmp->qmpphy_mode = new_mode;
 
 	/* Now everything's powered down, power up the right PHYs */
-	qmp_combo_com_init(qmp, true);
+	ret = qmp_combo_com_init(qmp, true);
+	if (ret)
+		return ret;
 
 	if ((qmp->usb_init_count || qmp->usb4_init_count) &&
-	    new_mode != QMPPHY_MODE_DP_ONLY)
-		qmp_combo_usb_power_on(qmp->usb_phy);
+	    new_mode != QMPPHY_MODE_DP_ONLY) {
+		ret = qmp_combo_usb_power_on(qmp->usb_phy);
+		if (ret)
+			return ret;
+	}
 
 	if ((new_mode == QMPPHY_MODE_USB3DP || new_mode == QMPPHY_MODE_DP_ONLY) &&
 	    qmp->dp_init_count)
@@ -4603,6 +4644,8 @@ static int qmp_combo_usb4_init(struct phy *phy)
 	}
 
 	/* USB4 mode takes precedence to USB3(+DP), force reconfigure the PHY */
+	qmp->target_mode = QMPPHY_MODE_USB4;
+	qmp->reconfig_pending = false;
 	ret = qmp_combo_reconfigure_phy(qmp, QMPPHY_MODE_USB4);
 	if (ret) {
 		clk_disable_unprepare(qmp->p2rr2p_pipe_clk);
@@ -5118,7 +5161,8 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
 				      enum typec_orientation orientation)
 {
 	struct qmp_combo *qmp = typec_switch_get_drvdata(sw);
-	const struct qmp_phy_cfg *cfg = qmp->cfg;
+
+	guard(mutex)(&qmp->phy_mutex);
 
 	if (qmp->qmpphy_mode == QMPPHY_MODE_USB4) {
 		/* QMPPHY has no orientation handling in USB4 mode, don't cache the setting */
@@ -5129,22 +5173,19 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
 	if (orientation == qmp->orientation || orientation == TYPEC_ORIENTATION_NONE)
 		return 0;
 
-	guard(mutex)(&qmp->phy_mutex);
 	qmp->orientation = orientation;
 
-	if (qmp->init_count) {
-		if (qmp->usb_init_count || qmp->usb4_init_count)
-			qmp_combo_usb_power_off(qmp->usb_phy);
-		qmp_combo_com_exit(qmp, true);
+	if (!qmp->init_count)
+		return 0;
 
-		qmp_combo_com_init(qmp, true);
-		if (qmp->usb_init_count || qmp->usb4_init_count)
-			qmp_combo_usb_power_on(qmp->usb_phy);
-		if (qmp->dp_init_count)
-			cfg->dp_aux_init(qmp);
+	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
+		dev_dbg(qmp->dev, "typec_switch_set: DP PHY is still in use, delaying switch\n");
+		qmp->reconfig_pending = true;
+		return 0;
 	}
 
-	return 0;
+	qmp->reconfig_pending = false;
+	return qmp_combo_reconfigure_phy(qmp, qmp->target_mode);
 }
 
 static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
@@ -5205,20 +5246,27 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
 		new_mode = QMPPHY_MODE_USB3_ONLY;
 	}
 
-	if (new_mode == qmp->qmpphy_mode) {
+	qmp->target_mode = new_mode;
+
+	/* The mux still receives Type-C events, even if all PHYs are uninitialized */
+	if (!qmp->init_count) {
+		qmp->qmpphy_mode = new_mode;
+		qmp->reconfig_pending = false;
+		return 0;
+	}
+
+	if (new_mode == qmp->qmpphy_mode && !qmp->reconfig_pending) {
 		dev_dbg(qmp->dev, "typec_mux_set: same qmpphy mode, bail out\n");
 		return 0;
 	}
 
 	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
 		dev_dbg(qmp->dev, "typec_mux_set: DP PHY is still in use, delaying switch\n");
+		qmp->reconfig_pending = true;
 		return 0;
 	}
 
-	/* The mux still receives Type-C events, even if all PHYs are uninitialized */
-	if (!qmp->init_count)
-		return 0;
-
+	qmp->reconfig_pending = false;
 	return qmp_combo_reconfigure_phy(qmp, new_mode);
 }
 
@@ -5597,6 +5645,7 @@ static int qmp_combo_probe(struct platform_device *pdev)
 		goto err_node_put;
 
 	qmp->qmpphy_mode = QMPPHY_MODE_USB3DP;
+	qmp->target_mode = qmp->qmpphy_mode;
 
 	if (of_property_present(dev->of_node, "mode-switch") ||
 	    of_property_present(dev->of_node, "orientation-switch")) {
@@ -5630,6 +5679,8 @@ static int qmp_combo_probe(struct platform_device *pdev)
 		} else {
 			dev_warn(dev, "unable to determine orientation & mode from data-lanes");
 		}
+
+		qmp->target_mode = qmp->qmpphy_mode;
 	}
 
 	ret = drm_aux_bridge_register(dev);
