@@ -4085,6 +4085,34 @@ static int qmp_combo_dp_calibrate(struct phy *phy)
 	return ret;
 }
 
+#define QMP_PIPE_CLK_REF_RATE			19200000UL
+
+static void qmp_combo_set_pipe_clk_rate(struct qmp_combo *qmp,
+					unsigned long rate)
+{
+	long rounded;
+	int ret;
+
+	rounded = clk_round_rate(qmp->pipe_clk, rate);
+	if (rounded <= 0)
+		return;
+
+	/*
+	 * Only switch to a lower reference rate when the parent mux exposes
+	 * an always-on reference source (e.g. BI_TCXO). Platforms whose pipe
+	 * clock has no reparentable mux or uses clk_regmap_phy_mux round
+	 * back to the nominal pipe rate or zero and are left untouched.
+	 */
+	if (rate < qmp->pipe_clk_fixed.fixed_rate &&
+	    (unsigned long)rounded >= qmp->pipe_clk_fixed.fixed_rate)
+		return;
+
+	ret = clk_set_rate(qmp->pipe_clk, rounded);
+	if (ret)
+		dev_warn(qmp->dev, "failed to set pipe_clk rate to %ld: %d\n",
+			 rounded, ret);
+}
+
 static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
 {
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
@@ -4093,6 +4121,7 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
 	void __iomem *pcs = qmp->pcs;
 	void __iomem *com = qmp->com;
 	void __iomem *aon_toggle;
+	unsigned long pipe_rate;
 	int ret;
 	u32 val;
 
@@ -4136,10 +4165,21 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
 	if (ret)
 		goto err_assert_reset;
 
+	/*
+	 * In DP-only mode the USB3 SerDes/PCS is held in reset and produces
+	 * no PIPE clock. Switch the GCC pipe clock mux to the reference clock
+	 * (BI_TCXO) so DWC3/USB2 continues receiving a live PIPE clock; select
+	 * the nominal PHY PIPE clock rate in all USB-capable modes.
+	 */
+	pipe_rate = (qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY) ?
+		    QMP_PIPE_CLK_REF_RATE : qmp->pipe_clk_fixed.fixed_rate;
+	qmp_combo_set_pipe_clk_rate(qmp, pipe_rate);
+
 	/* In DP-only mode, the pipe clk is still required for USB2 */
 	ret = clk_prepare_enable(qmp->pipe_clk);
 	if (ret) {
 		dev_err(qmp->dev, "pipe_clk enable failed err=%d\n", ret);
+		qmp_combo_set_pipe_clk_rate(qmp, QMP_PIPE_CLK_REF_RATE);
 		goto err_disable_clocks;
 	}
 
@@ -4213,8 +4253,9 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
 	qphy_clrbits(com, QPHY_V3_DP_COM_SWI_CTRL, 0x03);
 	qphy_clrbits(com, QPHY_V3_DP_COM_SW_RESET, SW_RESET);
 
-	qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL],
-			SW_PWRDN);
+	if (qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY)
+		qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL],
+			     SW_PWRDN);
 
 	return 0;
 
@@ -4225,7 +4266,8 @@ err_assert_reset:
 err_disable_regulators:
 	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
 err_decrement_count:
-	qmp->init_count--;
+	if (!force)
+		qmp->init_count--;
 
 	return ret;
 }
@@ -4237,9 +4279,11 @@ static int qmp_combo_com_exit(struct qmp_combo *qmp, bool force)
 	if (!force && --qmp->init_count)
 		return 0;
 
+	clk_disable_unprepare(qmp->pipe_clk);
+	qmp_combo_set_pipe_clk_rate(qmp, QMP_PIPE_CLK_REF_RATE);
+
 	reset_control_bulk_assert(cfg->num_resets, qmp->resets);
 
-	clk_disable_unprepare(qmp->pipe_clk);
 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
 
 	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
@@ -4407,15 +4451,10 @@ static int qmp_combo_usb_power_on(struct phy *phy)
 			PHY_INIT_COMPLETE_TIMEOUT);
 	if (ret) {
 		dev_err(qmp->dev, "phy initialization timed-out\n");
-		goto err_disable_pipe_clk;
+		return ret;
 	}
 
 	return 0;
-
-err_disable_pipe_clk:
-	clk_disable_unprepare(qmp->pipe_clk);
-
-	return ret;
 }
 
 static int qmp_combo_usb_power_off(struct phy *phy)
@@ -4459,15 +4498,17 @@ static int qmp_combo_usb_init(struct phy *phy)
 	if (ret)
 		return ret;
 
-	ret = qmp_combo_usb_power_on(phy);
-	if (ret) {
-		qmp_combo_com_exit(qmp, false);
-		return ret;
+	if (qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY) {
+		ret = qmp_combo_usb_power_on(phy);
+		if (ret) {
+			qmp_combo_com_exit(qmp, false);
+			return ret;
+		}
 	}
 
 	qmp->usb_init_count++;
 
-	return ret;
+	return 0;
 }
 
 static int qmp_combo_usb_exit(struct phy *phy)
@@ -4484,9 +4525,11 @@ static int qmp_combo_usb_exit(struct phy *phy)
 		return 0;
 	}
 
-	ret = qmp_combo_usb_power_off(phy);
-	if (ret)
-		return ret;
+	if (qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY) {
+		ret = qmp_combo_usb_power_off(phy);
+		if (ret)
+			return ret;
+	}
 
 	ret = qmp_combo_com_exit(qmp, false);
 	if (ret)
@@ -4722,7 +4765,9 @@ static int __maybe_unused qmp_combo_runtime_suspend(struct device *dev)
 		return 0;
 	}
 
-	qmp_combo_enable_autonomous_mode(qmp);
+	if (qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY &&
+	    (qmp->usb_init_count || qmp->usb4_init_count))
+		qmp_combo_enable_autonomous_mode(qmp);
 
 	clk_disable_unprepare(qmp->pipe_clk);
 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
@@ -4753,7 +4798,9 @@ static int __maybe_unused qmp_combo_runtime_resume(struct device *dev)
 		return ret;
 	}
 
-	qmp_combo_disable_autonomous_mode(qmp);
+	if (qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY &&
+	    (qmp->usb_init_count || qmp->usb4_init_count))
+		qmp_combo_disable_autonomous_mode(qmp);
 
 	return 0;
 }
