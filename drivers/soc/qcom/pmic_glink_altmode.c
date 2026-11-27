@@ -360,21 +360,21 @@ static void pmic_glink_altmode_worker(struct work_struct *work)
 	 * HPD notification
 	 */
 	if (alt_port->svid == USB_TYPEC_DP_SID) {
+		if (alt_port->hpd_state)
+			conn_status = connector_status_connected;
+		else
+			conn_status = connector_status_disconnected;
+
 		if (alt_port->mux_ctrl == MUX_CTRL_STATE_NO_CONN) {
+			drm_aux_hpd_bridge_notify(&alt_port->bridge->dev, conn_status);
 			pmic_glink_altmode_safe(altmode, alt_port);
 		} else {
 			pmic_glink_altmode_enable_dp(altmode, alt_port,
 						     alt_port->mode,
 						     alt_port->hpd_state,
 						     alt_port->hpd_irq);
+			drm_aux_hpd_bridge_notify(&alt_port->bridge->dev, conn_status);
 		}
-
-		if (alt_port->hpd_state)
-			conn_status = connector_status_connected;
-		else
-			conn_status = connector_status_disconnected;
-
-		drm_aux_hpd_bridge_notify(&alt_port->bridge->dev, conn_status);
 	} else if (alt_port->mux_ctrl == MUX_CTRL_STATE_TUNNELING) {
 		if (alt_port->svid == USB_TYPEC_TBT_SID)
 			pmic_glink_altmode_enable_tbt(altmode, alt_port);
@@ -492,7 +492,8 @@ static void pmic_glink_altmode_sc8280xp_notify(struct pmic_glink_altmode *altmod
 	if (svid == USB_TYPEC_DP_SID) {
 		dp = &notify->extended_data.dp;
 
-		alt_port->mode = dp->pin_assignment - DPAM_HPD_A;
+		alt_port->mode = dp->pin_assignment >= DPAM_HPD_A ?
+				 dp->pin_assignment - DPAM_HPD_A : 0;
 		alt_port->hpd_state = dp->hpd_state;
 		alt_port->hpd_irq = dp->hpd_irq;
 	} else if (alt_port->mux_ctrl == MUX_CTRL_STATE_TUNNELING) {
