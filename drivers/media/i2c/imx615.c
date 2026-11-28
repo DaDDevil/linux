@@ -33,6 +33,8 @@
 /* Chip ID */
 #define IMX615_REG_ID			0x0016
 #define IMX615_ID			0x0615
+#define IMX615_DETECT_RETRIES		3
+#define IMX615_DETECT_RETRY_DELAY_MS	50
 
 /* Factory identifier in OTP page 127. */
 #define IMX615_REG_OTP_MODE		0x0a00
@@ -1022,13 +1024,19 @@ static int imx615_read_fab_id(struct imx615 *imx615)
 	}
 
 restore_mode:
-	restore_ret = imx615_write_reg(imx615, IMX615_REG_OTP_MODE, 1, old_mode);
-	if (!ret)
-		ret = restore_ret;
+	if (ret != -ETIMEDOUT) {
+		restore_ret = imx615_write_reg(imx615, IMX615_REG_OTP_MODE, 1,
+					       old_mode);
+		if (!ret)
+			ret = restore_ret;
+	}
 restore_page:
-	restore_ret = imx615_write_reg(imx615, IMX615_REG_OTP_PAGE, 1, old_page);
-	if (!ret)
-		ret = restore_ret;
+	if (ret != -ETIMEDOUT) {
+		restore_ret = imx615_write_reg(imx615, IMX615_REG_OTP_PAGE, 1,
+					       old_page);
+		if (!ret)
+			ret = restore_ret;
+	}
 
 	return ret;
 }
@@ -1162,21 +1170,34 @@ static const struct v4l2_subdev_internal_ops imx615_internal_ops = {
 	.init_state = imx615_init_state,
 };
 
+static void imx615_disable_supplies(struct imx615 *imx615)
+{
+	unsigned int i = ARRAY_SIZE(imx615_supply_names);
+
+	while (i--)
+		regulator_disable(imx615->supplies[i].consumer);
+}
+
 static int imx615_power_on(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct imx615 *imx615 = to_imx615(sd);
+	unsigned int i;
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(imx615_supply_names),
-				    imx615->supplies);
-	if (ret < 0) {
-		dev_err(dev, "failed to enable regulators: %d\n", ret);
-		return ret;
-	}
-
-	/* Keep reset asserted while turning on clock */
+	/* Keep reset asserted while bringing up supplies and clock */
 	gpiod_set_value_cansleep(imx615->reset_gpio, 1);
+
+	/* Enable DOVDD (1.8V), AVDD (2.8V), then DVDD (1.056V) in order */
+	for (i = 0; i < ARRAY_SIZE(imx615_supply_names); i++) {
+		ret = regulator_enable(imx615->supplies[i].consumer);
+		if (ret < 0) {
+			dev_err(dev, "failed to enable %s supply: %d\n",
+				imx615_supply_names[i], ret);
+			goto error_regulators;
+		}
+		usleep_range(1000, 2000);
+	}
 
 	ret = clk_prepare_enable(imx615->inclk);
 	if (ret) {
@@ -1196,8 +1217,8 @@ static int imx615_power_on(struct device *dev)
 	return 0;
 
 error_regulators:
-	regulator_bulk_disable(ARRAY_SIZE(imx615_supply_names),
-			       imx615->supplies);
+	while (i--)
+		regulator_disable(imx615->supplies[i].consumer);
 
 	return ret;
 }
@@ -1212,9 +1233,9 @@ static int imx615_power_off(struct device *dev)
 	usleep_range(1000, 2000);
 
 	clk_disable_unprepare(imx615->inclk);
+	usleep_range(1000, 2000);
 
-	regulator_bulk_disable(ARRAY_SIZE(imx615_supply_names),
-			       imx615->supplies);
+	imx615_disable_supplies(imx615);
 
 	return 0;
 }
@@ -1310,6 +1331,44 @@ error:
 	return ret;
 }
 
+static bool imx615_is_transient_i2c_err(int ret)
+{
+	return ret == -ETIMEDOUT || ret == -EIO || ret == -EAGAIN;
+}
+
+static int imx615_power_on_and_detect(struct imx615 *imx615)
+{
+	unsigned int attempt;
+	int ret;
+
+	for (attempt = 0; attempt < IMX615_DETECT_RETRIES; attempt++) {
+		ret = imx615_power_on(imx615->dev);
+		if (ret) {
+			dev_err(imx615->dev, "failed to power-on the sensor\n");
+			return ret;
+		}
+
+		/* Check sensor module identity (0x0615) */
+		ret = imx615_detect(imx615);
+		if (!ret)
+			return 0;
+
+		imx615_power_off(imx615->dev);
+		if (!imx615_is_transient_i2c_err(ret) ||
+		    attempt + 1 == IMX615_DETECT_RETRIES) {
+			dev_err(imx615->dev, "failed to find sensor: %d\n", ret);
+			return ret;
+		}
+
+		dev_warn(imx615->dev,
+			 "sensor detect attempt %u/%u failed (%d), retrying\n",
+			 attempt + 1, IMX615_DETECT_RETRIES, ret);
+		msleep(IMX615_DETECT_RETRY_DELAY_MS);
+	}
+
+	return ret;
+}
+
 static int imx615_probe(struct i2c_client *client)
 {
 	struct imx615 *imx615;
@@ -1333,18 +1392,9 @@ static int imx615_probe(struct i2c_client *client)
 
 	mutex_init(&imx615->mutex);
 
-	ret = imx615_power_on(imx615->dev);
-	if (ret) {
-		dev_err(imx615->dev, "failed to power-on the sensor\n");
+	ret = imx615_power_on_and_detect(imx615);
+	if (ret)
 		goto error_mutex_destroy;
-	}
-
-	/* Check sensor module identity (0x0615) */
-	ret = imx615_detect(imx615);
-	if (ret) {
-		dev_err(imx615->dev, "failed to find sensor: %d\n", ret);
-		goto error_power_off;
-	}
 
 	/* Set default mode */
 	imx615->cur_mode = &supported_modes[0];
