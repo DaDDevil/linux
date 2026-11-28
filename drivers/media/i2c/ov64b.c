@@ -33,7 +33,7 @@
 #define OV64B_REG_ID			0x300b
 #define OV64B_ID			0x6442
 #define OV64B_DETECT_RETRIES		3
-#define OV64B_DETECT_RETRY_DELAY_MS	50
+#define OV64B_DETECT_RETRY_DELAY_MS	300
 
 /* Exposure control */
 #define OV64B_REG_EXPOSURE_CIT		0x3500
