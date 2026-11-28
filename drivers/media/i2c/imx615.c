@@ -34,7 +34,8 @@
 #define IMX615_REG_ID			0x0016
 #define IMX615_ID			0x0615
 #define IMX615_DETECT_RETRIES		3
-#define IMX615_DETECT_RETRY_DELAY_MS	50
+/* Exceed geni_i2c I2C_AUTO_SUSPEND_DELAY (250 ms) so the bus runtime-resets */
+#define IMX615_DETECT_RETRY_DELAY_MS	300
 
 /* Factory identifier in OTP page 127. */
 #define IMX615_REG_OTP_MODE		0x0a00
