@@ -3019,6 +3019,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
 					     "failed to register wireless charing power supply\n");
 	} else {
+		battmgr->unit = QCOM_BATTMGR_UNIT_mAh;
+
 		/* The OnePlus firmware uses properties 25/26 for PD/QC requests. */
 		if (battmgr->variant == QCOM_BATTMGR_SM8550 && !battmgr->oplus_otg_control)
 			psy_desc = &sm8550_bat_psy_desc;
