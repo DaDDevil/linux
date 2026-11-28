@@ -32,6 +32,8 @@
 /* Chip ID */
 #define OV64B_REG_ID			0x300b
 #define OV64B_ID			0x6442
+#define OV64B_DETECT_RETRIES		3
+#define OV64B_DETECT_RETRY_DELAY_MS	50
 
 /* Exposure control */
 #define OV64B_REG_EXPOSURE_CIT		0x3500
@@ -3972,6 +3974,44 @@ error:
 	return ret;
 }
 
+static bool ov64b_is_transient_i2c_err(int ret)
+{
+	return ret == -ETIMEDOUT || ret == -EIO || ret == -EAGAIN;
+}
+
+static int ov64b_power_on_and_detect(struct ov64b *ov64b)
+{
+	unsigned int attempt;
+	int ret;
+
+	for (attempt = 0; attempt < OV64B_DETECT_RETRIES; attempt++) {
+		ret = ov64b_power_on(ov64b->dev);
+		if (ret) {
+			dev_err(ov64b->dev, "failed to power-on the sensor\n");
+			return ret;
+		}
+
+		/* Check sensor module identity (0x6442) */
+		ret = ov64b_detect(ov64b);
+		if (!ret)
+			return 0;
+
+		ov64b_power_off(ov64b->dev);
+		if (!ov64b_is_transient_i2c_err(ret) ||
+		    attempt + 1 == OV64B_DETECT_RETRIES) {
+			dev_err(ov64b->dev, "failed to find sensor: %d\n", ret);
+			return ret;
+		}
+
+		dev_warn(ov64b->dev,
+			 "sensor detect attempt %u/%u failed (%d), retrying\n",
+			 attempt + 1, OV64B_DETECT_RETRIES, ret);
+		msleep(OV64B_DETECT_RETRY_DELAY_MS);
+	}
+
+	return ret;
+}
+
 static int ov64b_probe(struct i2c_client *client)
 {
 	struct ov64b *ov64b;
@@ -4002,18 +4042,9 @@ static int ov64b_probe(struct i2c_client *client)
 	dev_dbg(ov64b->dev, "sensor resources acquired\n");
 	mutex_init(&ov64b->mutex);
 
-	ret = ov64b_power_on(ov64b->dev);
-	if (ret) {
-		dev_err(ov64b->dev, "failed to power-on the sensor\n");
+	ret = ov64b_power_on_and_detect(ov64b);
+	if (ret)
 		goto error_mutex_destroy;
-	}
-
-	/* Check sensor module identity (0x6442) */
-	ret = ov64b_detect(ov64b);
-	if (ret) {
-		dev_err(ov64b->dev, "failed to find sensor: %d\n", ret);
-		goto error_power_off;
-	}
 
 	/* Set default mode */
 	ov64b->cur_mode = &supported_modes[0];
