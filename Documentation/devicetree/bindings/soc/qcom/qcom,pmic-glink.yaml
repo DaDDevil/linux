@@ -73,6 +73,11 @@ properties:
       - const: usb-connector
       - const: subboard
 
+  monitored-battery:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to a simple-battery node describing static battery
+      characteristics when firmware reports placeholder values.
+
   '#size-cells':
     const: 0
 
