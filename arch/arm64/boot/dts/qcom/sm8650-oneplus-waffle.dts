@@ -23,6 +23,15 @@
 	    serial1 = &uart14;
     };
 
+	battery: battery {
+		compatible = "simple-battery";
+		device-chemistry = "lithium-ion";
+		charge-full-design-microamp-hours = <2700000>;
+		energy-full-design-microwatt-hours = <21006000>;
+		voltage-min-design-microvolt = <6600000>;
+		voltage-max-design-microvolt = <8900000>;
+	};
+
 	memory@a0000000 {
 		device_type = "memory";
 		reg = <0x00 0x816e0000 0x00 0x00320000>,
@@ -126,6 +135,7 @@
 			      <&pmk8550_vadc ADC5_GEN3_AMUX4_THM_100K_PU(7)>,
 			      <&pmk8550_vadc ADC5_GEN3_AMUX3_GPIO_100K_PU(7)>;
 		io-channel-names = "battery-connector", "usb-connector", "subboard";
+		monitored-battery = <&battery>;
 
 	connector@0 {
 		compatible = "usb-c-connector";
