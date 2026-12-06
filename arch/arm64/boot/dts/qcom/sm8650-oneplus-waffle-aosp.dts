@@ -11,7 +11,7 @@
 
 / {
 	chosen {
-		bootargs = "console=tty0 earlycon firmware_class.path=/vendor/firmware/ init=/init printk.devkmsg=on deferred_probe_timeout=30 clk_ignore_unused pd_ignore_unused allow_mismatched_32bit_el0 no_console_suspend androidboot.hardware=waffle androidboot.boot_devices=soc@0/1d84000.ufshc androidboot.usbcontroller=a600000.usb androidboot.verifiedbootstate=orange androidboot.selinux=permissive";
+		bootargs = "console=tty0 earlycon firmware_class.path=/vendor/firmware/ rdinit=/system/bin/waffle_loop_init waffle.loop_boot=1 printk.devkmsg=on deferred_probe_timeout=30 clk_ignore_unused pd_ignore_unused allow_mismatched_32bit_el0 no_console_suspend androidboot.hardware=waffle androidboot.boot_devices=soc@0/1d84000.ufshc androidboot.usbcontroller=a600000.usb androidboot.verifiedbootstate=orange androidboot.selinux=permissive";
 	};
 
 	firmware {
