@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * OnePlus 12 (waffle) Mainline AOSP Device Tree variant.
+ * Inherits hardware description from sm8650-oneplus-waffle.dts while
+ * replacing Linux rootfs bootargs with Android first-stage init configuration.
+ */
+
+/dts-v1/;
+
+#include "sm8650-oneplus-waffle.dts"
+
+/ {
+	chosen {
+		bootargs = "console=tty0 earlycon firmware_class.path=/vendor/firmware/ init=/init printk.devkmsg=on deferred_probe_timeout=30 clk_ignore_unused pd_ignore_unused allow_mismatched_32bit_el0 no_console_suspend androidboot.hardware=waffle androidboot.boot_devices=soc@0/1d84000.ufshc androidboot.usbcontroller=a600000.usb androidboot.verifiedbootstate=orange androidboot.selinux=permissive";
+	};
+
+	firmware {
+		android {
+			compatible = "android,firmware";
+			hardware = "waffle";
+			boot_devices = "soc@0/1d84000.ufshc";
+		};
+	};
+
+	/*
+	 * Use hyphenated ALSA card name so AudioReach requests
+	 * qcom/sm8650/OnePlus-12-tplg.bin (AOSP Make PRODUCT_COPY_FILES
+	 * cannot contain spaces in filenames).
+	 */
+	sound {
+		model = "OnePlus-12";
+	};
+};
