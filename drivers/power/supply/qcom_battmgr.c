@@ -8,7 +8,9 @@
 #include <linux/debugfs.h>
 #include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
+#include <linux/jiffies.h>
 #include <linux/limits.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
@@ -126,6 +128,14 @@ enum qcom_battmgr_variant {
 #define OPLUS_DIRECT_MAX_CURR_MA		3000
 #define OPLUS_DIRECT_MAX_CELL_MV		4400
 #define OPLUS_DIRECT_LEASE		(15 * HZ)
+#define OPLUS_OEM_CACHE_TTL		msecs_to_jiffies(500)
+#define OPLUS_SINGLE_CELL_MAX_UV	5500000
+#define OPLUS_MIN_RATE_FOR_TIME_UA	50000
+#define OPLUS_WAFFLE_DESIGN_CHARGE_UAH	2700000
+#define OPLUS_WAFFLE_DESIGN_ENERGY_UWH	21006000
+#define OPLUS_WAFFLE_NOMINAL_VOLT_UV	7780000
+#define OPLUS_WAFFLE_VOLT_MIN_DESIGN_UV	6600000
+#define OPLUS_WAFFLE_VOLT_MAX_DESIGN_UV	8900000
 
 enum qcom_battmgr_oplus_direct_state {
 	OPLUS_DIRECT_IDLE,
@@ -320,6 +330,9 @@ struct qcom_battmgr_info {
 	unsigned int charge_type;
 	unsigned int design_capacity;
 	unsigned int last_full_capacity;
+	unsigned int energy_full_design;
+	unsigned int nominal_voltage;
+	unsigned int voltage_min_design;
 	unsigned int voltage_max_design;
 	unsigned int voltage_max;
 	unsigned int capacity_low;
@@ -341,6 +354,8 @@ struct qcom_battmgr_status {
 	unsigned int status;
 	unsigned int health;
 	unsigned int capacity;
+	unsigned int energy_now;
+	unsigned int energy_full;
 	unsigned int percent;
 	int current_now;
 	int power_now;
@@ -399,6 +414,8 @@ struct qcom_battmgr_oplus {
 	u32 mos_state;
 	u32 oem_data[OPLUS_BUFFER_WORDS];
 	u32 oem_words;
+	unsigned long oem_updated_at;
+	bool oem_valid;
 	u32 pps_pdos[PDO_MAX_OBJECTS];
 	u32 pps_imax;
 	u32 pps_vmax;
@@ -439,6 +456,7 @@ struct qcom_battmgr {
 	struct qcom_battmgr_oplus oplus;
 	bool status_follows_power_online;
 	bool oplus_otg_control;
+	bool oplus_dual_cell;
 
 	struct work_struct enable_work;
 	struct work_struct oplus_otg_work;
@@ -673,6 +691,149 @@ out_unlock:
 	return ret;
 }
 
+static int qcom_battmgr_oplus_oem_read(struct qcom_battmgr *battmgr);
+
+static bool qcom_battmgr_waffle_is_static_prop(enum power_supply_property psp)
+{
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
+	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool qcom_battmgr_waffle_is_oem_prop(enum power_supply_property psp)
+{
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CAPACITY:
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+	case POWER_SUPPLY_PROP_POWER_NOW:
+	case POWER_SUPPLY_PROP_TEMP:
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+	case POWER_SUPPLY_PROP_CHARGE_NOW:
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+	case POWER_SUPPLY_PROP_ENERGY_NOW:
+	case POWER_SUPPLY_PROP_ENERGY_FULL:
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+	case POWER_SUPPLY_PROP_STATE_OF_HEALTH:
+	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG:
+	case POWER_SUPPLY_PROP_TIME_TO_FULL_AVG:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * OnePlus 12 (waffle) uses a 2S1P dual-cell battery managed on ADSP.
+ * Standard BATTMGR_BAT_PROPERTY_GET mixes single-cell voltage with 2S pack
+ * capacities, inverts current_now polarity, reports -(V_ocv_mV)^2 in
+ * power_now, and returns placeholder design capacity, cycle count, SOH, and
+ * time estimates.  Read coherent dual-cell gauge telemetry from
+ * OPLUS_OEM_READ_BUFFER and normalize to Linux power_supply pack units.
+ */
+static int qcom_battmgr_bat_waffle_update_gauge(struct qcom_battmgr *battmgr)
+{
+	u32 *data = battmgr->oplus.oem_data;
+	u32 cell_max_uv, cell_min_uv, pack_uv;
+	u32 fcc_uah, rm_uah, nom_uv;
+	s32 raw_curr, curr_ua, temp_deci_c;
+	int ret;
+
+	mutex_lock(&battmgr->lock);
+
+	if (READ_ONCE(battmgr->oplus.oem_valid) &&
+	    time_before(jiffies, battmgr->oplus.oem_updated_at + OPLUS_OEM_CACHE_TTL)) {
+		ret = 0;
+		goto out_unlock;
+	}
+
+	ret = qcom_battmgr_oplus_oem_read(battmgr);
+	if (ret) {
+		if (ret > 0)
+			ret = -EREMOTEIO;
+		goto out_unlock;
+	}
+
+	cell_max_uv = data[2];
+	if (cell_max_uv < 2000000 || cell_max_uv > 5000000) {
+		ret = -ENODATA;
+		goto out_unlock;
+	}
+
+	if (data[13] >= 2000 && data[13] <= 5000)
+		cell_min_uv = data[13] * 1000;
+	else
+		cell_min_uv = cell_max_uv;
+	pack_uv = cell_max_uv + cell_min_uv;
+
+	raw_curr = (s32)data[1];
+	curr_ua = raw_curr == INT_MIN ? INT_MAX : -raw_curr;
+
+	battmgr->status.voltage_now = pack_uv;
+	battmgr->status.current_now = curr_ua;
+	battmgr->status.power_now = (int)div_s64((s64)pack_uv * curr_ua, 1000000);
+
+	temp_deci_c = (s32)data[0];
+	if (temp_deci_c > -400 && temp_deci_c < 1000)
+		battmgr->status.temperature = temp_deci_c;
+
+	if (data[3] <= 10000)
+		battmgr->status.percent =
+			clamp_t(unsigned int, DIV_ROUND_CLOSEST(data[3], 100), 0, 100);
+	else
+		battmgr->status.percent = (unsigned int)-1;
+
+	if (data[6] > 0 && data[6] <= 10000) {
+		fcc_uah = data[6] * 1000;
+		rm_uah = min(data[4], data[6]) * 1000;
+		nom_uv = battmgr->info.nominal_voltage;
+
+		battmgr->info.last_full_capacity = fcc_uah;
+		battmgr->info.charge_count = rm_uah;
+		battmgr->status.capacity = rm_uah;
+		battmgr->status.energy_full = div_u64((u64)fcc_uah * nom_uv, 1000000);
+		battmgr->status.energy_now = div_u64((u64)rm_uah * nom_uv, 1000000);
+	} else {
+		fcc_uah = 0;
+		rm_uah = 0;
+		battmgr->info.last_full_capacity = 0;
+		battmgr->info.charge_count = 0;
+		battmgr->status.capacity = 0;
+		battmgr->status.energy_full = 0;
+		battmgr->status.energy_now = 0;
+	}
+
+	battmgr->info.cycle_count = data[7];
+	battmgr->status.soh_percent = (data[8] > 0 && data[8] <= 100) ? data[8] : 0;
+
+	if (curr_ua <= -OPLUS_MIN_RATE_FOR_TIME_UA && rm_uah > 0)
+		battmgr->status.discharge_time =
+			(unsigned int)min_t(u64, div64_u64((u64)rm_uah * 3600ULL,
+							   (u64)(-curr_ua)), INT_MAX);
+	else
+		battmgr->status.discharge_time = U32_MAX;
+
+	if (curr_ua >= OPLUS_MIN_RATE_FOR_TIME_UA && fcc_uah > rm_uah)
+		battmgr->status.charge_time =
+			(unsigned int)min_t(u64, div64_u64((u64)(fcc_uah - rm_uah) * 3600ULL,
+							   (u64)curr_ua), INT_MAX);
+	else
+		battmgr->status.charge_time = U32_MAX;
+
+	battmgr->oplus.oem_updated_at = jiffies;
+	WRITE_ONCE(battmgr->oplus.oem_valid, true);
+
+out_unlock:
+	mutex_unlock(&battmgr->lock);
+	return ret;
+}
+
 static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 					 enum power_supply_property psp,
 					 union power_supply_propval *val)
@@ -681,19 +842,36 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	enum qcom_battmgr_unit unit = battmgr->unit;
 	int ret;
 
-	if (!battmgr->service_up)
+	if (battmgr->oplus_dual_cell) {
+		if (qcom_battmgr_waffle_is_static_prop(psp)) {
+			ret = 0;
+			goto read_prop;
+		}
+		if (!READ_ONCE(battmgr->service_up)) {
+			if (psp == POWER_SUPPLY_PROP_PRESENT) {
+				val->intval = 0;
+				return 0;
+			}
+			return -EAGAIN;
+		}
+	} else if (!battmgr->service_up) {
 		return -EAGAIN;
+	}
 
 	if (battmgr->status_follows_power_online &&
 	    psp == POWER_SUPPLY_PROP_STATUS)
 		ret = qcom_battmgr_bat_waffle_update_status(battmgr);
+	else if (battmgr->oplus_dual_cell && qcom_battmgr_waffle_is_oem_prop(psp))
+		ret = qcom_battmgr_bat_waffle_update_gauge(battmgr);
 	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
-	    battmgr->variant == QCOM_BATTMGR_X1E80100)
+		 battmgr->variant == QCOM_BATTMGR_X1E80100)
 		ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
 	else
 		ret = qcom_battmgr_bat_sm8350_update(battmgr, psp);
 	if (ret < 0)
 		return ret;
+
+read_prop:
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -714,6 +892,9 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
 		val->intval = battmgr->info.cycle_count;
 		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
+		val->intval = battmgr->info.voltage_min_design;
+		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		val->intval = battmgr->info.voltage_max_design;
 		break;
@@ -725,6 +906,9 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
 		val->intval = battmgr->status.voltage_ocv;
+		if (battmgr->oplus_dual_cell && val->intval > 0 &&
+		    val->intval < OPLUS_SINGLE_CELL_MAX_UV)
+			val->intval *= 2;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		val->intval = battmgr->status.current_now;
@@ -740,6 +924,8 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		if (unit != QCOM_BATTMGR_UNIT_mAh)
 			return -ENODATA;
+		if (battmgr->oplus_dual_cell && !battmgr->info.last_full_capacity)
+			return -ENODATA;
 		val->intval = battmgr->info.last_full_capacity;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_EMPTY:
@@ -750,17 +936,31 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		if (unit != QCOM_BATTMGR_UNIT_mAh)
 			return -ENODATA;
+		if (battmgr->oplus_dual_cell && !battmgr->info.last_full_capacity)
+			return -ENODATA;
 		val->intval = battmgr->status.capacity;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		if (battmgr->oplus_dual_cell && !battmgr->info.last_full_capacity)
+			return -ENODATA;
 		val->intval = battmgr->info.charge_count;
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
+		if (battmgr->oplus_dual_cell) {
+			val->intval = battmgr->info.energy_full_design;
+			break;
+		}
 		if (unit != QCOM_BATTMGR_UNIT_mWh)
 			return -ENODATA;
 		val->intval = battmgr->info.design_capacity;
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_FULL:
+		if (battmgr->oplus_dual_cell) {
+			if (!battmgr->status.energy_full)
+				return -ENODATA;
+			val->intval = battmgr->status.energy_full;
+			break;
+		}
 		if (unit != QCOM_BATTMGR_UNIT_mWh)
 			return -ENODATA;
 		val->intval = battmgr->info.last_full_capacity;
@@ -771,6 +971,12 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 		val->intval = battmgr->info.capacity_low;
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_NOW:
+		if (battmgr->oplus_dual_cell) {
+			if (!battmgr->status.energy_full)
+				return -ENODATA;
+			val->intval = battmgr->status.energy_now;
+			break;
+		}
 		if (unit != QCOM_BATTMGR_UNIT_mWh)
 			return -ENODATA;
 		val->intval = battmgr->status.capacity;
@@ -787,12 +993,18 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 		val->intval = battmgr->status.resistance;
 		break;
 	case POWER_SUPPLY_PROP_STATE_OF_HEALTH:
+		if (battmgr->oplus_dual_cell && !battmgr->status.soh_percent)
+			return -ENODATA;
 		val->intval = battmgr->status.soh_percent;
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG:
+		if (battmgr->oplus_dual_cell && battmgr->status.discharge_time == U32_MAX)
+			return -ENODATA;
 		val->intval = battmgr->status.discharge_time;
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_FULL_AVG:
+		if (battmgr->oplus_dual_cell && battmgr->status.charge_time == U32_MAX)
+			return -ENODATA;
 		val->intval = battmgr->status.charge_time;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
@@ -1060,6 +1272,44 @@ static const struct power_supply_desc sm8350_bat_psy_desc = {
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = sm8350_bat_props,
 	.num_properties = ARRAY_SIZE(sm8350_bat_props),
+	.get_property = qcom_battmgr_bat_get_property,
+};
+
+static const enum power_supply_property waffle_bat_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_CHARGE_TYPE,
+	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_VOLTAGE_OCV,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_POWER_NOW,
+	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_ENERGY_NOW,
+	POWER_SUPPLY_PROP_ENERGY_FULL,
+	POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
+	POWER_SUPPLY_PROP_MODEL_NAME,
+	POWER_SUPPLY_PROP_TIME_TO_FULL_AVG,
+	POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
+	POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
+	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
+};
+
+static const struct power_supply_desc waffle_bat_psy_desc = {
+	.name = "qcom-battmgr-bat",
+	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.properties = waffle_bat_props,
+	.num_properties = ARRAY_SIZE(waffle_bat_props),
 	.get_property = qcom_battmgr_bat_get_property,
 };
 
@@ -2309,6 +2559,8 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 	case NOTIF_BAT_STATUS:
 	case NOTIF_BAT_PROPERTY:
 	case NOTIF_BAT_CHARGING_STATE:
+		if (battmgr->oplus_dual_cell)
+			WRITE_ONCE(battmgr->oplus.oem_valid, false);
 		power_supply_changed(battmgr->bat_psy);
 		break;
 	case NOTIF_USB_PROPERTY:
@@ -2324,10 +2576,14 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 	case NOTIF_PD_CONNECT_HARD_RESET:
 	case NOTIF_OPLUS_OTG_ENABLE:
 	case NOTIF_OPLUS_OTG_DISABLE:
+		if (battmgr->oplus_dual_cell)
+			WRITE_ONCE(battmgr->oplus.oem_valid, false);
 		power_supply_changed(battmgr->bat_psy);
 		power_supply_changed(battmgr->usb_psy);
 		break;
 	case NOTIF_WLS_PROPERTY:
+		if (battmgr->oplus_dual_cell)
+			WRITE_ONCE(battmgr->oplus.oem_valid, false);
 		power_supply_changed(battmgr->wls_psy);
 		break;
 	default:
@@ -2861,6 +3117,11 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 		if (ret)
 			dev_err(battmgr->dev, "failed to enable OnePlus AP OTG control: %d\n", ret);
 	}
+
+	if (battmgr->oplus_dual_cell) {
+		qcom_battmgr_bat_waffle_update_gauge(battmgr);
+		power_supply_changed(battmgr->bat_psy);
+	}
 }
 
 static void qcom_battmgr_oplus_otg_worker(struct work_struct *work)
@@ -2910,6 +3171,7 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 		schedule_work(&battmgr->enable_work);
 	} else {
 		battmgr->service_up = false;
+		WRITE_ONCE(battmgr->oplus.oem_valid, false);
 		WRITE_ONCE(battmgr->oplus.otg_state, false);
 		WRITE_ONCE(battmgr->oplus.direct_abort, true);
 		if (battmgr->oplus_otg_control &&
@@ -2929,6 +3191,35 @@ static const struct of_device_id qcom_battmgr_of_variants[] = {
 	/* Unmatched devices falls back to QCOM_BATTMGR_SM8350 */
 	{}
 };
+
+static void qcom_battmgr_oplus_init_battery_info(struct qcom_battmgr *battmgr)
+{
+	struct power_supply_battery_info *binfo;
+
+	battmgr->info.design_capacity = OPLUS_WAFFLE_DESIGN_CHARGE_UAH;
+	battmgr->info.energy_full_design = OPLUS_WAFFLE_DESIGN_ENERGY_UWH;
+	battmgr->info.voltage_min_design = OPLUS_WAFFLE_VOLT_MIN_DESIGN_UV;
+	battmgr->info.voltage_max_design = OPLUS_WAFFLE_VOLT_MAX_DESIGN_UV;
+
+	if (!power_supply_get_battery_info(battmgr->bat_psy, &binfo)) {
+		if (binfo->charge_full_design_uah > 0)
+			battmgr->info.design_capacity = binfo->charge_full_design_uah;
+		if (binfo->energy_full_design_uwh > 0)
+			battmgr->info.energy_full_design = binfo->energy_full_design_uwh;
+		if (binfo->voltage_min_design_uv > 0)
+			battmgr->info.voltage_min_design = binfo->voltage_min_design_uv;
+		if (binfo->voltage_max_design_uv > 0)
+			battmgr->info.voltage_max_design = binfo->voltage_max_design_uv;
+		power_supply_put_battery_info(battmgr->bat_psy, binfo);
+	}
+
+	if (battmgr->info.design_capacity && battmgr->info.energy_full_design)
+		battmgr->info.nominal_voltage =
+			div64_u64((u64)battmgr->info.energy_full_design * 1000000ULL,
+				  battmgr->info.design_capacity);
+	else
+		battmgr->info.nominal_voltage = OPLUS_WAFFLE_NOMINAL_VOLT_UV;
+}
 
 static char *qcom_battmgr_battery[] = { "battery" };
 
@@ -2954,6 +3245,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	battmgr->status_follows_power_online =
 		of_device_is_compatible(dev->of_node, "oneplus,waffle-pmic-glink");
 	battmgr->oplus_otg_control = battmgr->status_follows_power_online;
+	battmgr->oplus_dual_cell = battmgr->status_follows_power_online;
 	battmgr->oplus.pps_voltage_mv = 5000;
 	battmgr->oplus.pps_current_ma = 1000;
 
@@ -3024,6 +3316,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		/* The OnePlus firmware uses properties 25/26 for PD/QC requests. */
 		if (battmgr->variant == QCOM_BATTMGR_SM8550 && !battmgr->oplus_otg_control)
 			psy_desc = &sm8550_bat_psy_desc;
+		else if (battmgr->oplus_dual_cell)
+			psy_desc = &waffle_bat_psy_desc;
 		else
 			psy_desc = &sm8350_bat_psy_desc;
 
@@ -3031,6 +3325,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		if (IS_ERR(battmgr->bat_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
 					     "failed to register battery power supply\n");
+		if (battmgr->oplus_dual_cell)
+			qcom_battmgr_oplus_init_battery_info(battmgr);
 
 		battmgr->usb_psy = devm_power_supply_register(dev, &sm8350_usb_psy_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->usb_psy))
