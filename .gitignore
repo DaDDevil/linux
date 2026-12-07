@@ -10,6 +10,7 @@
 #
 # Normal rules (sorted alphabetically)
 #
+AGENTS-WAFFLE.md
 .*
 *.a
 *.asn1.[ch]
